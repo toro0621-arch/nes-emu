@@ -487,6 +487,9 @@ const slotsHint = $('slots-hint');
 const libraryEl = $('library');
 const libraryHint = $('library-hint');
 const SLOTS = 3;
+/** クイックセーブの場所（上の 💾・📂 ボタン。メニューの一覧ではいちばん上） */
+const QUICK = 0;
+const slotName = (slot: number) => (slot === QUICK ? 'クイックセーブ' : `スロット ${slot}`);
 let menuOpen = false;
 
 $('menu-open').addEventListener('click', () => void openMenu());
@@ -1024,12 +1027,12 @@ function cachePut(id: string, slot: number, v: StoredState): void {
 function prefetchStates(id: string): void {
   setTimeout(async () => {
     if (currentId !== id || cacheOf(id).size > 0) return;
-    const metas = await Promise.all(Array.from({ length: SLOTS }, (_, i) => getStateMeta(id, i + 1)));
+    const metas = await Promise.all(Array.from({ length: SLOTS + 1 }, (_, i) => getStateMeta(id, i)));
     let best = -1;
-    for (let i = 0; i < SLOTS; i++) if (metas[i] && (best < 0 || metas[i]!.time > metas[best]!.time)) best = i;
+    for (let i = 0; i <= SLOTS; i++) if (metas[i] && (best < 0 || metas[i]!.time > metas[best]!.time)) best = i;
     if (best < 0 || currentId !== id || cacheOf(id).size > 0) return;
-    const v = await getState(id, best + 1);
-    if (v && currentId === id && cacheOf(id).size === 0) cachePut(id, best + 1, v);
+    const v = await getState(id, best);
+    if (v && currentId === id && cacheOf(id).size === 0) cachePut(id, best, v);
   }, 3000);
 }
 
@@ -1046,15 +1049,15 @@ async function renderSlots(): Promise<void> {
   // 時刻と画面だけ読む（中身はロードするときに読む）
   const cache = cacheOf(id);
   const metas = await Promise.all(
-    Array.from({ length: SLOTS }, (_, i) => {
-      const c = cache.get(`${i + 1}`);
-      return c ? Promise.resolve({ time: c.time, thumb: c.thumb }) : getStateMeta(id, i + 1);
+    Array.from({ length: SLOTS + 1 }, (_, i) => {
+      const c = cache.get(`${i}`);
+      return c ? Promise.resolve({ time: c.time, thumb: c.thumb }) : getStateMeta(id, i);
     }),
   );
   if (id !== currentId) return;
   slotsEl.replaceChildren();
-  for (let slot = 1; slot <= SLOTS; slot++) {
-    const saved = metas[slot - 1];
+  for (let slot = QUICK; slot <= SLOTS; slot++) {
+    const saved = metas[slot];
     const row = document.createElement('div');
     row.className = 'slot';
     const thumb = document.createElement('img');
@@ -1063,7 +1066,7 @@ async function renderSlots(): Promise<void> {
     if (saved?.thumb) thumb.src = saved.thumb;
     const info = document.createElement('div');
     info.className = 'info';
-    info.textContent = `スロット ${slot}`;
+    info.textContent = slotName(slot);
     const time = document.createElement('small');
     time.textContent = saved ? formatTime(saved.time) : '空き';
     info.append(time);
@@ -1077,7 +1080,7 @@ async function renderSlots(): Promise<void> {
       // ファイルに書き出す（バックアップ・不具合の調査用）
       const exp = button('⤓', () => void exportState(slot), 'btn');
       exp.title = 'ファイルに書き出す';
-      exp.setAttribute('aria-label', `スロット ${slot} をファイルに書き出す`);
+      exp.setAttribute('aria-label', `${slotName(slot)} をファイルに書き出す`);
       row.append(exp);
     }
     slotsEl.append(row);
@@ -1113,7 +1116,7 @@ async function doSave(slot: number): Promise<void> {
   const id = currentId;
   const value: StoredState = { time: Date.now(), thumb: makeThumb(), state: machine.saveState() };
   cachePut(id, slot, value);
-  showToast(`スロット ${slot} にセーブしました`);
+  showToast(slot === QUICK ? 'クイックセーブしました' : `スロット ${slot} にセーブしました`);
   void renderSlots();
   // 保存領域へは後ろで書く（終わるのを待たずに遊べる）
   const ok = await putState(id, slot, value);
@@ -1141,7 +1144,7 @@ async function doLoad(slot: number): Promise<void> {
   img.src = saved.thumb;
   acc = 0;
   closeMenu();
-  showToast(`スロット ${slot} をロードしました`);
+  showToast(slot === QUICK ? 'クイックロードしました' : `スロット ${slot} をロードしました`);
 }
 
 // ゲーム一覧はフォルダ式：最初に本体ごとのフォルダ、開くとその本体のゲーム
@@ -1331,6 +1334,32 @@ window.addEventListener('keyup', (e) => {
 });
 
 // ---- 早送り ----
+// クイックセーブ・ロード：メニューを開かずにすぐ。ロードは間違えて押すと今の続きが消えるので、2 回押す
+$('qsave').addEventListener('click', () => {
+  if (machine) void doSave(QUICK);
+});
+const qloadButton = $<HTMLButtonElement>('qload');
+let qloadArmed = 0;
+qloadButton.addEventListener('click', async () => {
+  if (!machine || !currentId) return;
+  if (Date.now() < qloadArmed) {
+    qloadArmed = 0;
+    qloadButton.classList.remove('on');
+    await doLoad(QUICK);
+    return;
+  }
+  const has = cacheOf(currentId).has(`${QUICK}`) || (await getStateMeta(currentId, QUICK)) !== null;
+  if (!has) {
+    showToast('クイックセーブがまだありません（💾 で保存）');
+    return;
+  }
+  qloadArmed = Date.now() + 2500;
+  qloadButton.classList.add('on');
+  showToast('もう一度 📂 を押すとクイックロード');
+  setTimeout(() => {
+    if (Date.now() >= qloadArmed) qloadButton.classList.remove('on');
+  }, 2600);
+});
 const ffButton = $<HTMLButtonElement>('ff');
 /** 1〜3 倍は 0.25 刻み、その上は 4・6 倍 */
 const FF_SPEEDS = [1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 4, 6];

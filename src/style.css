@@ -253,8 +253,11 @@ html.landscape header {
   padding: 0;
 }
 html.landscape header .btn {
-  padding: 4px 9px;
+  padding: 4px 7px;
   font-size: 12px;
+}
+html.landscape #menu-open .lbl {
+  display: none;
 }
 html.landscape #fps {
   font-size: 11px;
@@ -332,6 +335,7 @@ html.landscape #toast {
   -webkit-user-select: none;
 }
 #rewind.on,
+#qload.on,
 #ff.on {
   background: var(--accent);
   border-color: var(--accent);
@@ -712,16 +716,27 @@ header .btn {
 #fps {
   white-space: nowrap;
 }
-@media (max-width: 380px) {
+/* 上のボタンが多いので、縦画面のスマホでは「メニュー」の文字を省いて詰める */
+@media (max-width: 460px) {
   header {
-    gap: 5px;
+    gap: 6px;
     padding: 8px 8px;
   }
   header .btn {
-    padding: 8px 9px;
+    padding: 8px 10px;
   }
   #menu-open .lbl {
     display: none;
+  }
+}
+@media (max-width: 380px) {
+  header {
+    gap: 4px;
+    padding: 8px 6px;
+  }
+  header .btn {
+    padding: 7px 6px;
+    font-size: 13px;
   }
   #fps {
     font-size: 11px;
