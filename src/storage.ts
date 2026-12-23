@@ -45,8 +45,36 @@ function openDb(): Promise<IDBDatabase> {
         if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      // スマホでは、メモリが足りないときなどにブラウザのほうから接続を切られることがある。次に使うときに開き直す
+      db.onclose = () => (dbPromise = null);
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
+  });
+}
+
+/** トランザクションを始める。接続が切れていたら 1 回だけ開き直す */
+async function begin(storeName: string, mode: IDBTransactionMode): Promise<IDBTransaction> {
+  try {
+    return (await open()).transaction(storeName, mode);
+  } catch {
+    dbPromise = null;
+    return (await open()).transaction(storeName, mode);
+  }
+}
+
+/** 書き込みが本当に終わる（端末に入る）まで待つ */
+function finished(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
   });
 }
 
@@ -55,12 +83,10 @@ async function run<T>(
   fn: (store: IDBObjectStore) => IDBRequest<T>,
   storeName = STORE,
 ): Promise<T> {
-  const db = await open();
-  return new Promise<T>((resolve, reject) => {
-    const req = fn(db.transaction(storeName, mode).objectStore(storeName));
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+  const tx = await begin(storeName, mode);
+  const req = fn(tx.objectStore(storeName));
+  await finished(tx);
+  return req.result;
 }
 
 /** 保存できない環境（プライベートモードなど）では何もしない */
@@ -97,9 +123,21 @@ export async function romId(data: Uint8Array): Promise<string> {
   return `fnv-${(h >>> 0).toString(16)}-${data.length}`;
 }
 
-export async function saveSram(id: string, data: Uint8Array): Promise<boolean> {
+/** セーブデータを保存した時刻の置き場所（「つづき」とどちらが新しいかを比べるため） */
+const timeKey = (id: string) => `${id}:time`;
+
+export async function saveSram(id: string, data: Uint8Array, time = Date.now()): Promise<boolean> {
   try {
-    await run('readwrite', (s) => s.put(data.slice(), id), SAVES);
+    const copy = data.slice();
+    const tx = await begin(SAVES, 'readwrite');
+    const done = finished(tx);
+    const st = tx.objectStore(SAVES);
+    st.put(copy, id);
+    st.put(time, timeKey(id));
+    await done;
+    // これより前の「閉じる直前の分」は、もういらない
+    const pending = readPending(id);
+    if (pending && pending.time <= time) dropPending(id);
     return true;
   } catch {
     return false;
@@ -107,48 +145,58 @@ export async function saveSram(id: string, data: Uint8Array): Promise<boolean> {
 }
 
 // ページが閉じられる瞬間は IndexedDB の書き込みが間に合わないことがあるので、
-// そのときだけ localStorage に同期的に書いておき、次に読み込むときに IndexedDB へ移す
+// そのときだけ localStorage に同期的に書いておき、次に読み込むときに IndexedDB へ移す。
+// 中身は「時刻|base64」（前の版は base64 だけ）
 const PENDING = 'nes-emu:pending-save:';
 
 export function saveSramNow(id: string, data: Uint8Array): void {
   try {
     let bin = '';
     for (let i = 0; i < data.length; i++) bin += String.fromCharCode(data[i]);
-    localStorage.setItem(PENDING + id, btoa(bin));
+    localStorage.setItem(PENDING + id, `${Date.now()}|${btoa(bin)}`);
   } catch {
     // 無視
   }
 }
 
-function takePending(id: string): Uint8Array | null {
+function readPending(id: string): { time: number; data: Uint8Array } | null {
   try {
-    const b64 = localStorage.getItem(PENDING + id);
-    if (b64 === null) return null;
-    return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const v = localStorage.getItem(PENDING + id);
+    if (v === null) return null;
+    const bar = v.indexOf('|');
+    const time = bar < 0 ? 0 : Number(v.slice(0, bar)) || 0;
+    return { time, data: Uint8Array.from(atob(v.slice(bar + 1)), (c) => c.charCodeAt(0)) };
   } catch {
     return null;
   }
 }
 
-export async function loadSram(id: string): Promise<Uint8Array | null> {
-  const pending = takePending(id);
-  if (pending) {
-    // 閉じる直前の分のほうが新しい。IndexedDB へ移せたら localStorage から消す
-    if (await saveSram(id, pending)) {
-      try {
-        localStorage.removeItem(PENDING + id);
-      } catch {
-        // 無視
-      }
-    }
-    return pending;
+function dropPending(id: string): void {
+  try {
+    localStorage.removeItem(PENDING + id);
+  } catch {
+    // 無視
   }
+}
+
+/** セーブデータと、保存した時刻（前の版で保存したものは時刻が分からないので 0） */
+export async function loadSram(id: string): Promise<{ data: Uint8Array; time: number } | null> {
+  let stored: Uint8Array | null = null;
+  let time = 0;
   try {
     const data = await run<Uint8Array | undefined>('readonly', (s) => s.get(id), SAVES);
-    return data instanceof Uint8Array ? data : null;
+    if (data instanceof Uint8Array) stored = data;
+    time = (await run<number | undefined>('readonly', (s) => s.get(timeKey(id)), SAVES)) ?? 0;
   } catch {
-    return null;
+    // 読めなければ、閉じる直前の分だけを見る
   }
+  const pending = readPending(id);
+  // 閉じる直前の分のほうが新しいときだけ使う（IndexedDB へ移せたら localStorage から消える）
+  if (pending && (!stored || pending.time > time || time === 0)) {
+    await saveSram(id, pending.data, pending.time);
+    return pending;
+  }
+  return stored ? { data: stored, time } : null;
 }
 
 // ---- ゲーム一覧 ----
@@ -224,8 +272,16 @@ export async function listLibrary(): Promise<LibraryEntry[]> {
 /** ゲーム一覧から消す（バッテリーのセーブとどこでもセーブも一緒に消す） */
 export async function deleteLibrary(id: string): Promise<void> {
   try {
+    const card = (await getLibrary(id))?.cardId ?? id;
     await run('readwrite', (s) => s.delete(id), LIBRARY);
-    await run('readwrite', (s) => s.delete(id), SAVES);
+    // 何枚組のゲームは、ほかのディスクが同じメモリーカードを使っている間は残す
+    const rest = await listLibrary();
+    for (const save of new Set([id, card])) {
+      if (rest.some((e) => (e.cardId ?? e.id) === save)) continue;
+      await run('readwrite', (s) => s.delete(save), SAVES);
+      await run('readwrite', (s) => s.delete(timeKey(save)), SAVES);
+      dropPending(save);
+    }
     await run('readwrite', (s) => s.delete(IDBKeyRange.bound(`${id}:`, `${id}:\uffff`)), STATES);
   } catch {
     // 無視
@@ -243,17 +299,13 @@ export interface StoredState {
 
 export async function putState(id: string, slot: number, value: StoredState): Promise<boolean> {
   try {
-    const db = await open();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STATES, 'readwrite');
-      const st = tx.objectStore(STATES);
-      st.put(value, `${id}:${slot}`);
-      // 一覧に出す時刻と画面だけ、別に入れておく（一覧を出すたびに大きな中身を全部読まなくてすむように）
-      st.put({ time: value.time, thumb: value.thumb }, `${id}:${slot}:meta`);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
-    });
+    const tx = await begin(STATES, 'readwrite');
+    const done = finished(tx);
+    const st = tx.objectStore(STATES);
+    st.put(value, `${id}:${slot}`);
+    // 一覧に出す時刻と画面だけ、別に入れておく（一覧を出すたびに大きな中身を全部読まなくてすむように）
+    st.put({ time: value.time, thumb: value.thumb }, `${id}:${slot}:meta`);
+    await done;
     return true;
   } catch {
     return false;

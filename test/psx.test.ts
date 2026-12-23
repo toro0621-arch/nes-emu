@@ -193,4 +193,22 @@ describe('PlayStation のテストプログラム（npm run fetch-test-roms で 
     expect(biosRegion(mk('System ROM Version 2.2 12/04/95 E'))).toBe('SCEE');
     expect(biosRegion(new Uint8Array(1024))).toBe(null);
   });
+
+  it('SPU への転送（DMA4）は、終わりの合図が送った量のぶん遅れて 1 回だけ来る', () => {
+    const p = new Psx(BIOS);
+    p.stopAt = 1e9;
+    p.write32(0x1f8010f4, (1 << 23) | (1 << 20)); // DMA4 の割り込みを使う
+    p.write32(0x1f8010c0, 0x10000);
+    p.write32(0x1f8010c4, (64 << 16) | 16); // 1024 ワード
+    p.write32(0x1f8010c8, 0x01000201);
+    expect(p.read32(0x1f8010c8) & 0x01000000).not.toBe(0); // まだ転送中
+    expect(p.istat & 8).toBe(0);
+    const due = p.spuDmaAt;
+    expect(due - p.cycles).toBe(1024 * 16);
+    expect(p.stopAt).toBe(due);
+    p.runFrame();
+    expect(p.spuDmaAt).toBe(-1);
+    expect(p.read32(0x1f8010c8) & 0x01000000).toBe(0);
+    expect(p.istat & 8).toBe(8);
+  });
 });

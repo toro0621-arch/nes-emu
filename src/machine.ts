@@ -793,6 +793,7 @@ export class PsxMachine implements Machine {
     return captureState('psx', this.id, this.parts(), skip);
   }
   loadState(st: SaveState) {
+    this.psx.spuDmaAt = -1; // 前の版のセーブには入っていない
     applyState(st, 'psx', this.id, this.parts());
     // メモリの中身が変わったので、関数にしたプログラムは全部捨てる
     this.psx.cpu.jit?.clear();

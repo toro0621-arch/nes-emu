@@ -84,6 +84,8 @@ applyLayout();
 const keyboard = new KeyboardInput();
 
 let machine: Machine | null = null;
+/** エラーが起きて止めてある本体（ロード・リセット・巻き戻しで元に戻る） */
+let halted: Machine | null = null;
 let image: ImageData | null = null;
 
 /** 本体の画面バッファを canvas に描けるようにし、画面の大きさ（縦横比）を合わせる */
@@ -158,6 +160,23 @@ let currentRom: { name: string; data: Uint8Array } | null = null;
 /** プレイステーションの CD のファイル */
 let currentFiles: DiscFile[] | null = null;
 
+/** resumed：つづきから再開した。older：ゲーム内のセーブより古い「つづき」があったので使わなかった（使うなら呼ぶ） */
+type Started = { loadedSave: boolean; resumed?: boolean; older?: () => void };
+
+/** 始めたときのお知らせ */
+function startedToast(s: Started | null, resumed = '前のつづきから再開しました', loaded = 'セーブデータを読み込みました'): void {
+  const older = s?.older;
+  if (older) {
+    showToast('ゲーム内のセーブのほうが新しいので、そちらで始めました', {
+      label: '前のつづきへ',
+      run: () => {
+        if (confirm('前のつづきに戻ると、ゲーム内のセーブもそのときの古いものに戻ります。よろしいですか？')) older();
+      },
+    });
+  } else if (s?.resumed) showToast(resumed, { label: '最初から', run: restartFromBeginning });
+  else if (s?.loadedSave && loaded) showToast(loaded);
+}
+
 /**
  * ROM を読み込んで動かし始める。セーブデータがあれば、ゲームが読む前に入れておく。
  * 読み込めなければ null、読み込めたらセーブデータを入れたかどうかを返す
@@ -169,7 +188,7 @@ async function startRom(
   knownId?: string,
   cardId?: string,
   fresh = false,
-): Promise<{ loadedSave: boolean; resumed?: boolean } | null> {
+): Promise<Started | null> {
   if (currentRom && currentRom.data === data && !files) return { loadedSave: false };
   if (files && knownId && knownId === currentId) return { loadedSave: false };
   await flushSave(); // 前の ROM のセーブを書き出しておく
@@ -199,11 +218,13 @@ async function startRom(
   }
   const id = discKey ?? (await romId(data));
   let loadedSave = false;
+  let saveTime = 0;
   const ram = next.saveRam;
   if (ram) {
     const saved = await loadSram(cardId ?? id);
     if (saved) {
-      ram.set(saved.subarray(0, ram.length));
+      ram.set(saved.data.subarray(0, ram.length));
+      saveTime = saved.time;
       loadedSave = true;
     }
     next.afterSaveLoaded();
@@ -245,18 +266,21 @@ async function startRom(
     return { loadedSave };
   }
   // 前に遊んだところの続きがあれば、そこから
-  const resumed = await autoLoad(next, id);
-  return { loadedSave, resumed };
+  const r = await autoLoad(next, id, saveTime);
+  return { loadedSave, resumed: r === true, ...(typeof r === 'function' ? { older: r } : {}) };
 }
 
 // ---- つづきから自動で再開 ----
-// アプリを離れる（ほかのアプリに切り替える・閉じる）たびに、どこでもセーブの「0 番」に今の状態を入れておく
-const AUTO_SLOT = 0;
+// アプリを離れる（ほかのアプリに切り替える・閉じる）たびに、どこでもセーブの「9 番」（一覧には出ない）に今の状態を入れておく。
+// 前は 0 番だったが、クイックセーブと同じ場所で、クイックセーブが消えていた
+const AUTO_SLOT = 9;
+const OLD_AUTO_SLOT = 0;
 let autoSaving = false;
 async function autoSave(): Promise<void> {
   const m = machine;
   const id = currentId;
-  if (!m || !id || autoSaving) return;
+  // エラーで止まった状態は残さない（次に開いたときもまた止まってしまう）
+  if (!m || !id || autoSaving || m === halted) return;
   autoSaving = true;
   try {
     await putState(id, AUTO_SLOT, { time: Date.now(), thumb: makeThumb(), state: m.saveState() });
@@ -264,22 +288,46 @@ async function autoSave(): Promise<void> {
     autoSaving = false;
   }
 }
-async function autoLoad(m: Machine, id: string): Promise<boolean> {
-  const saved = await getState(id, AUTO_SLOT);
+/**
+ * つづきから再開する（できたら true）。
+ * アプリが急に落ちたときなどは、「つづき」よりゲーム内のセーブのほうが新しいことがある。「つづき」にはそのときのセーブデータも
+ * 入っているので、そのまま再開すると新しいセーブが消えてしまう。そのときは再開せず、「つづき」を使うための関数を返す
+ */
+async function autoLoad(m: Machine, id: string, saveTime: number): Promise<boolean | (() => void)> {
+  const saved = (await getState(id, AUTO_SLOT)) ?? (await getState(id, OLD_AUTO_SLOT));
   if (!saved || machine !== m) return false;
-  try {
+  const resume = () => {
+    if (machine !== m) return;
     m.loadState(saved.state as SaveState);
+    rewind.clear();
+    acc = 0;
+    const img = new Image();
+    img.onload = () => ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    img.src = saved.thumb;
+  };
+  try {
+    if (m.saveRam && saveTime > saved.time) {
+      const before = m.saveState();
+      const ram = m.saveRam.slice();
+      const dirty = m.saveDirty;
+      m.loadState(saved.state as SaveState);
+      const old = m.saveRam;
+      if (!old || old.length !== ram.length || ram.some((b, i) => b !== old[i])) {
+        m.loadState(before);
+        m.saveDirty = dirty;
+        return resume;
+      }
+    }
+    resume();
   } catch {
     return false; // 古い形式などは使わない
   }
-  const img = new Image();
-  img.onload = () => ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  img.src = saved.thumb;
   return true;
 }
 /** 続きを捨てて、電源を入れ直したところから */
 function restartFromBeginning(): void {
   if (!machine) return;
+  halted = null;
   machine.reset();
   applyCheats();
   rewind.clear();
@@ -287,13 +335,24 @@ function restartFromBeginning(): void {
   showToast('最初から始めました');
 }
 
+/** 書いている途中のセーブの数（閉じる瞬間に、書き終わっていなければ予備にも書く） */
+let flushing = 0;
+let saveFailed = false;
 /** バッテリーバックアップの RAM が変わっていれば保存する */
 async function flushSave(): Promise<void> {
   const mapper = machine;
   const id = currentSaveId;
   if (!mapper?.saveRam || !mapper.saveDirty || !id) return;
   mapper.saveDirty = false;
-  if (!(await saveSram(id, mapper.saveRam))) mapper.saveDirty = true;
+  flushing++;
+  const ok = await saveSram(id, mapper.saveRam);
+  flushing--;
+  if (!ok) {
+    mapper.saveDirty = true;
+    // 1 秒ごとにやり直すので、知らせるのは最初の 1 回だけ
+    if (!saveFailed) showToast('ゲームのセーブを端末に保存できていません。メニューの「書き出し」で控えを取ってください');
+  }
+  saveFailed = !ok;
 }
 // ゲームは何度かに分けて書くことが多いので、1 秒ごとにまとめて保存。アプリを閉じる・切り替えるときはすぐ保存
 setInterval(() => void flushSave(), 1000);
@@ -305,7 +364,7 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('pagehide', () => {
   const mapper = machine;
-  if (mapper?.saveRam && mapper.saveDirty && currentSaveId) {
+  if (mapper?.saveRam && (mapper.saveDirty || flushing > 0) && currentSaveId) {
     saveSramNow(currentSaveId, mapper.saveRam);
     mapper.saveDirty = false;
   }
@@ -326,8 +385,7 @@ romInput.addEventListener('change', async () => {
   if (disc) {
     closeMenu();
     const started = await startRom(disc.name, new Uint8Array(0), disc.files);
-    if (started?.resumed) showToast('前のつづきから再開しました', { label: '最初から', run: restartFromBeginning });
-    else if (started?.loadedSave) showToast('メモリーカードを読み込みました');
+    startedToast(started, undefined, 'メモリーカードを読み込みました');
     return;
   }
   let name = file.name;
@@ -344,9 +402,7 @@ romInput.addEventListener('change', async () => {
   }
   const started = await startRom(name, data);
   closeMenu();
-  if (!started) return;
-  if (started.resumed) showToast('前のつづきから再開しました', { label: '最初から', run: restartFromBeginning });
-  else if (started.loadedSave) showToast('セーブデータを読み込みました');
+  startedToast(started);
 });
 
 // 前回の ROM があれば読み込んでおく（音は最初のタップで出始める）
@@ -354,8 +410,7 @@ void loadLastRom().then(async (rom) => {
   if (!rom || machine) return;
   // （ゲーム一覧ができる前に遊んでいた ROM も、ここで一覧に入る）
   const started = await startRom(rom.name, rom.data, rom.files, rom.ref, rom.cardId);
-  if (started?.resumed)
-    showToast(`「${baseName(rom.name)}」のつづきから再開しました`, { label: '最初から', run: restartFromBeginning });
+  if (started?.resumed || started?.older) startedToast(started, `「${baseName(rom.name)}」のつづきから再開しました`);
   else if (started) showToast(`前回の「${rom.name}」を読み込みました${started.loadedSave ? '（セーブデータあり）' : ''}`);
 });
 
@@ -473,6 +528,7 @@ resetButton.addEventListener('click', () => {
   if (machine && confirm('ゲームをリセットして最初から始めます。ゲームの中でセーブしたデータは消えません。よろしいですか？')) {
     // まだ保存していないゲーム内のセーブを先に保存しておく
     void flushSave();
+    halted = null;
     machine.reset();
     applyCheats();
     bindScreen(machine);
@@ -1102,6 +1158,7 @@ $<HTMLInputElement>('state-file').addEventListener('change', async (e) => {
   try {
     const { state } = stateFromJson(await file.text());
     machine.loadState(state);
+    halted = null;
     rewind.clear();
     acc = 0;
     closeMenu();
@@ -1133,6 +1190,7 @@ async function doLoad(slot: number): Promise<void> {
   try {
     // メモリに置いたものは、ロードしたあとのゲームに書きかえられないように写してから使う
     machine.loadState(structuredClone(saved.state) as SaveState);
+    halted = null;
   } catch (e) {
     showToast(e instanceof Error ? e.message : 'ロードできませんでした');
     return;
@@ -1227,8 +1285,7 @@ function libraryRow(entry: LibraryEntry): HTMLLIElement {
     if (playing) return closeMenu();
     closeMenu();
     const started = await startRom(entry.name, entry.data, entry.files, entry.id, entry.cardId);
-    if (started?.resumed) showToast('前のつづきから再開しました', { label: '最初から', run: restartFromBeginning });
-    else if (started?.loadedSave) showToast('セーブデータを読み込みました');
+    startedToast(started);
   });
   const del = confirmButton('削除', '消す？', async () => {
     await deleteLibrary(entry.id);
@@ -1308,6 +1365,7 @@ const rewindButton = $<HTMLButtonElement>('rewind');
 const rewindOn = (e: Event) => {
   e.preventDefault();
   if (!machine) return;
+  halted = null; // エラーで止まったところからも、巻き戻して戻れる
   rewind.active = true;
   rewind.last = null;
   rewindButton.classList.add('on');
@@ -1479,9 +1537,27 @@ let frames = 0;
 let fpsTime = last;
 
 function loop(now: number): void {
+  // 先に次を予約しておく（途中でエラーが起きても、画面全体が止まったままにならないように）
+  requestAnimationFrame(loop);
+  try {
+    step(now);
+  } catch (e) {
+    console.error(e);
+    halted = machine;
+    rewind.active = false;
+    rewindButton.classList.remove('on');
+    showToast('エミュレーターの中でエラーが起きて止まりました。ロードか巻き戻しで戻れます', {
+      label: '最初から',
+      run: restartFromBeginning,
+      sticky: true,
+    });
+  }
+}
+
+function step(now: number): void {
   const dt = now - last;
   last = now;
-  if (machine && image && !document.hidden && !menuOpen) {
+  if (machine && image && machine !== halted && !document.hidden && !menuOpen) {
     // プレイステーションのメモリーカードは本物どおり遅い（ゲームが 1 回読み書きするごとに画面 2 枚ぶん待つ）ので、
     // 「セーブ中です」の間は自動で早送りする
     const autoFf = !fastForward && psxAutoFf && machine.system === 'psx' && (machine as PsxMachine).cardBusy;
@@ -1561,7 +1637,6 @@ function loop(now: number): void {
     frames = 0;
     fpsTime = now;
   }
-  requestAnimationFrame(loop);
 }
 requestAnimationFrame(loop);
 

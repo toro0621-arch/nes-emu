@@ -17,6 +17,8 @@ const LINE_NTSC = 2172;
 const LINE_PAL = 2169;
 const LINES_NTSC = 263;
 const LINES_PAL = 314;
+/** SPU への転送 1 ワードにかかるクロック */
+const SPU_DMA_WORD = 16;
 
 export class Psx implements PsxBus {
   ram = new Uint8Array(2 * 1024 * 1024);
@@ -46,6 +48,9 @@ export class Psx implements PsxBus {
   chcr = new Uint32Array(7);
   dpcr = 0x07654321;
   dicr = 0;
+
+  /** SPU への転送（DMA4）が終わる時刻（-1 = 転送していない） */
+  spuDmaAt = -1;
 
   gte = new Gte();
   cpu: R3000;
@@ -462,6 +467,7 @@ export class Psx implements PsxBus {
       case 8:
         if (ch === 6) this.chcr[ch] = ((v & 0x51000000) | 0x2) >>> 0;
         else this.chcr[ch] = v >>> 0;
+        if (ch === 4) this.spuDmaAt = -1;
         this.tryDma(ch);
         return;
     }
@@ -477,14 +483,27 @@ export class Psx implements PsxBus {
     if (master && (!was || edge)) this.raise(3);
   }
 
-  /** 始める条件がそろったら、全部いっぺんに転送する */
+  /** 始める条件がそろったら、全部いっぺんに転送する（SPU だけは、終わりの知らせを本物のように遅らせる） */
   tryDma(ch: number): void {
     const c = this.chcr[ch];
     const sync = (c >> 9) & 3;
     const go = sync === 0 ? (c & 0x01000000) !== 0 && (c & 0x10000000) !== 0 : (c & 0x01000000) !== 0;
     if (!go) return;
     // MDEC から出すのは、出せるものがあるときだけ
+    const before = this.cycles;
     this.runDma(ch);
+    if (ch === 4) {
+      // 音のデータを送り終わった合図を 1 回だけ見るゲームがあり、すぐに終わると、合図を別のところが先に受け取って
+      // 待ち続けてしまう（スーパーロボット大戦α：ストーリーの解説を飛ばすと真っ黒のまま）
+      this.spuDmaAt = this.cycles + (this.cycles - before) * SPU_DMA_WORD;
+      this.soon(this.spuDmaAt);
+      return;
+    }
+    this.finishDma(ch);
+  }
+
+  /** 転送が終わった印と割り込み */
+  private finishDma(ch: number): void {
     this.chcr[ch] = (this.chcr[ch] & ~0x11000000) >>> 0;
     if (this.dicr & (1 << (16 + ch))) {
       this.dicr = (this.dicr | (1 << (24 + ch))) >>> 0;
@@ -568,12 +587,17 @@ export class Psx implements PsxBus {
     const tm = this.timers.nextEvent();
     if (tm < t) t = tm;
     if (this.sio.pendingAt >= 0 && this.sio.pendingAt < t) t = this.sio.pendingAt;
+    if (this.spuDmaAt >= 0 && this.spuDmaAt < t) t = this.spuDmaAt;
     return t;
   }
 
   private events(): void {
     this.cdrom.tick();
     this.sio.tick();
+    if (this.spuDmaAt >= 0 && this.cycles >= this.spuDmaAt) {
+      this.spuDmaAt = -1;
+      this.finishDma(4);
+    }
     this.timers.syncAll();
   }
 
